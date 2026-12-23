@@ -10,7 +10,7 @@
 import SpriteKit
 
 /// Every tappable node, identified by its SKNode name.
-private enum ButtonID: Equatable {
+nonisolated private enum ButtonID: Equatable {
     // Popup buttons
     case resume, newGame, endPopup, settingsClose, toggleAutoPencil, themeLight, themeDark
     case difficulty(Int)
@@ -81,8 +81,10 @@ class SudokuScene: SKScene {
 
     // Board nodes
     private var boardNode = SKNode()
+    private var cellSize: CGFloat = 0
     private var labels = [[SKLabelNode]]()
     private var highlightNodes = [[SKShapeNode]]()
+    private var solvedShadeNodes = [[SKShapeNode]]()
     private var candidateNodes = [[[SKLabelNode]]]()
     private var selectionNode: SKShapeNode?
     private var invalidOverlay: SKLabelNode?
@@ -152,6 +154,8 @@ class SudokuScene: SKScene {
         isDarkMode ? SKColor(red: 0.45, green: 0.85, blue: 0.45, alpha: 1) : SKColor(red: 0.0, green: 0.45, blue: 0.0, alpha: 1)
     }
     private var boardFillColor: SKColor { isDarkMode ? SKColor(white: 0.18, alpha: 1) : SKColor(white: 0.95, alpha: 1) }
+    /// Background for cells holding a final answer, so they stand apart from cells with a single pencil mark.
+    private var solvedCellFillColor: SKColor { isDarkMode ? SKColor(white: 0.32, alpha: 1) : SKColor(white: 0.80, alpha: 1) }
     private var highlightColor: SKColor {
         isDarkMode ? SKColor(red: 0.55, green: 0.45, blue: 0.1, alpha: 0.7) : SKColor(red: 1.0, green: 0.95, blue: 0.5, alpha: 0.6)
     }
@@ -214,12 +218,14 @@ class SudokuScene: SKScene {
         let origin = frame.origin
         let side = frame.width
         let cellSize = side / CGFloat(gridSize)
+        self.cellSize = cellSize
 
         // background square
         let bg = SKShapeNode(rect: frame, cornerRadius: 4)
         bg.fillColor = boardFillColor
         bg.strokeColor = textColor
         bg.lineWidth = 2
+        bg.zPosition = -2 // sibling order is ignored, so layer explicitly beneath the cell shading
         boardNode.addChild(bg)
 
         // grid lines (thicker every third line)
@@ -242,14 +248,26 @@ class SudokuScene: SKScene {
         // per-cell highlight, value label, and 3×3 pencil-mark labels
         labels = []
         highlightNodes = []
+        solvedShadeNodes = []
         candidateNodes = []
         for r in 0..<gridSize {
             var labelRow = [SKLabelNode]()
             var highlightRow = [SKShapeNode]()
+            var shadeRow = [SKShapeNode]()
             var candidateRow = [[SKLabelNode]]()
             for c in 0..<gridSize {
                 let center = CGPoint(x: origin.x + CGFloat(c) * cellSize + cellSize / 2,
                                      y: origin.y + CGFloat(gridSize - 1 - r) * cellSize + cellSize / 2)
+
+                // Shading shown behind cells that hold a final answer (given or player-entered).
+                let shade = SKShapeNode(rectOf: CGSize(width: cellSize - 2, height: cellSize - 2))
+                shade.fillColor = solvedCellFillColor
+                shade.strokeColor = .clear
+                shade.position = center
+                shade.isHidden = true
+                shade.zPosition = -1
+                boardNode.addChild(shade)
+                shadeRow.append(shade)
 
                 let hl = SKShapeNode(rectOf: CGSize(width: cellSize - 6, height: cellSize - 6), cornerRadius: 3)
                 hl.fillColor = highlightColor
@@ -269,16 +287,13 @@ class SudokuScene: SKScene {
                 boardNode.addChild(label)
                 labelRow.append(label)
 
+                // Size and position are set per refresh by layoutCandidates(row:col:).
                 var smalls = [SKLabelNode]()
-                let spacing = cellSize * 0.28 / 1.1
-                for i in 0..<9 {
-                    let sLabel = SKLabelNode(fontNamed: "AvenirNext-Regular")
-                    sLabel.fontSize = cellSize * 0.20
+                for _ in 0..<9 {
+                    let sLabel = SKLabelNode(fontNamed: "AvenirNext-DemiBold")
                     sLabel.fontColor = textColor
                     sLabel.verticalAlignmentMode = .center
                     sLabel.horizontalAlignmentMode = .center
-                    sLabel.position = CGPoint(x: center.x + CGFloat(i % 3 - 1) * spacing,
-                                              y: center.y + CGFloat(1 - i / 3) * spacing)
                     sLabel.zPosition = 0.9
                     boardNode.addChild(sLabel)
                     smalls.append(sLabel)
@@ -287,6 +302,7 @@ class SudokuScene: SKScene {
             }
             labels.append(labelRow)
             highlightNodes.append(highlightRow)
+            solvedShadeNodes.append(shadeRow)
             candidateNodes.append(candidateRow)
         }
 
@@ -312,15 +328,52 @@ class SudokuScene: SKScene {
                 let value = game.board[r][c]
                 labels[r][c].text = value == 0 ? "" : "\(value)"
                 labels[r][c].fontColor = game.given[r][c] ? textColor : userValueColor
-                // pencil marks are hidden once the cell has a value
-                let marks = value == 0 ? game.candidates[r][c] : []
-                for (i, node) in candidateNodes[r][c].enumerated() {
-                    node.text = marks.contains(i + 1) ? "\(i + 1)" : ""
-                }
+                solvedShadeNodes[r][c].isHidden = value == 0
+                layoutCandidates(row: r, col: c)
             }
         }
         updateHighlights()
         updateKeypad()
+    }
+
+    /// Grid shape and font size (as a fraction of the cell) for showing `count` pencil marks.
+    /// Fewer marks get a smaller grid and therefore larger digits.
+    private func candidateGrid(for count: Int) -> (columns: Int, rows: Int, fontScale: CGFloat, spacingScale: CGFloat) {
+        switch count {
+        case 0, 1: (1, 1, 0.42, 0)
+        case 2: (2, 1, 0.36, 0.38)
+        case 3, 4: (2, 2, 0.32, 0.36)
+        case 5, 6: (3, 2, 0.27, 0.29)
+        default: (3, 3, 0.24, 0.29)
+        }
+    }
+
+    /// Shows the cell's pencil marks in ascending order, packed into a centered grid sized to the count.
+    private func layoutCandidates(row r: Int, col c: Int) {
+        let nodes = candidateNodes[r][c]
+        // pencil marks are hidden once the cell has a value
+        let marks = game.board[r][c] == 0 ? game.candidates[r][c].sorted() : []
+        let grid = candidateGrid(for: marks.count)
+        let fontSize = cellSize * grid.fontScale
+        let spacing = cellSize * grid.spacingScale
+        let center = labels[r][c].position
+
+        for (i, node) in nodes.enumerated() {
+            guard i < marks.count else {
+                node.text = ""
+                continue
+            }
+            let gridRow = i / grid.columns
+            let gridCol = i % grid.columns
+            // Center a partially filled last row (e.g. 3 marks show as 2 on top, 1 centered below).
+            let itemsInRow = min(grid.columns, marks.count - gridRow * grid.columns)
+            let dx = (CGFloat(gridCol) - CGFloat(itemsInRow - 1) / 2) * spacing
+            let dy = (CGFloat(grid.rows - 1) / 2 - CGFloat(gridRow)) * spacing
+
+            node.text = "\(marks[i])"
+            if node.fontSize != fontSize { node.fontSize = fontSize }
+            node.position = CGPoint(x: center.x + dx, y: center.y + dy)
+        }
     }
 
     /// Highlights every cell containing, or pencil-marked with, the selected cell's value.
@@ -652,6 +705,9 @@ class SudokuScene: SKScene {
         overlay.text = "✕"
         overlay.fontSize = 40
         overlay.fontColor = .red
+        // Center the ✕ on the cell rather than sitting it on its text baseline.
+        overlay.verticalAlignmentMode = .center
+        overlay.horizontalAlignmentMode = .center
         overlay.position = pos
         overlay.zPosition = 10
         addChild(overlay)
