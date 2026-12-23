@@ -4,696 +4,649 @@
 //
 //  Created by automated assistant on 5/5/26.
 //
+//  Draws the game and handles input. Rules and saving live in SudokuGame.swift.
+//
 
 import SpriteKit
 
+/// Every tappable node, identified by its SKNode name.
+private enum ButtonID: Equatable {
+    // Popup buttons
+    case resume, newGame, endPopup, settingsClose, toggleAutoPencil, themeLight, themeDark
+    case difficulty(Int)
+    // Keypad buttons
+    case digit(Int)
+    case clear, solve, settings, pencil, copyPaste
+
+    private static let fixed: [ButtonID] = [
+        .resume, .newGame, .endPopup, .settingsClose, .toggleAutoPencil, .themeLight, .themeDark,
+        .clear, .solve, .settings, .pencil, .copyPaste,
+    ]
+
+    var name: String {
+        switch self {
+        case .resume: "resume"
+        case .newGame: "new_game"
+        case .endPopup: "end_popup"
+        case .settingsClose: "settings_close"
+        case .toggleAutoPencil: "toggle_auto_pencil"
+        case .themeLight: "theme_light"
+        case .themeDark: "theme_dark"
+        case .difficulty(let level): "difficulty_\(level)"
+        case .digit(let n): "digit_\(n)"
+        case .clear: "key_clear"
+        case .solve: "key_solve"
+        case .settings: "key_settings"
+        case .pencil: "key_pencil"
+        case .copyPaste: "key_copy_paste"
+        }
+    }
+
+    init?(name: String) {
+        if let match = Self.fixed.first(where: { $0.name == name }) {
+            self = match
+        } else if name.hasPrefix("difficulty_"), let level = Int(name.dropFirst("difficulty_".count)) {
+            self = .difficulty(level)
+        } else if name.hasPrefix("digit_"), let n = Int(name.dropFirst("digit_".count)), (1...9).contains(n) {
+            self = .digit(n)
+        } else {
+            return nil
+        }
+    }
+
+    /// Buttons that live on popups rather than the keypad.
+    var isPopupButton: Bool {
+        switch self {
+        case .resume, .newGame, .endPopup, .settingsClose, .toggleAutoPencil, .themeLight, .themeDark, .difficulty:
+            true
+        case .digit, .clear, .solve, .settings, .pencil, .copyPaste:
+            false
+        }
+    }
+}
+
 class SudokuScene: SKScene {
 
-    let gridSize = 9
-    var board = [[Int]]()
-    var given = [[Bool]]()
-    var userFilled = [[Bool]]() // Track cells filled by user
-    var labels = [[SKLabelNode?]]()
-    var selectedCell: (r: Int, c: Int)?
-    var highlightNodes = [[SKShapeNode?]]()
-    var keypadLabels = [Int: SKLabelNode]()
-    var keypadBGs = [Int: SKShapeNode]()
-    private var invalidOverlay: SKLabelNode?
-    private var winPopup: SKNode?
-    private var gameWon = false
-    // pencil marks (candidates)
-    var candidates = [[Set<Int>]]()
-    var candidateNodes = [[[SKLabelNode]]]()
-    var pencilMode = false
-    var candidateClipboard: Set<Int>? = nil
-    private var longPressWorkItem: DispatchWorkItem?
-    var copyMode = false // false = Copy, true = Paste
-    var copyPasteLabel: SKLabelNode?
-    var disabledNumbers = Set<Int>()
+    private let gridSize = SudokuGame.size
+    private var game = SudokuGame.blank
 
-    // visual nodes
+    // Input state
+    private var selectedCell: (r: Int, c: Int)?
+    private var pencilMode = false
+    private var copyMode = false // false = Copy, true = Paste
+    private var candidateClipboard: Set<Int>?
+    private var longPressTask: Task<Void, Never>?
+    private var longPressStart: CGPoint?
+    private var gameOver = false
+
+    // Board nodes
     private var boardNode = SKNode()
+    private var labels = [[SKLabelNode]]()
+    private var highlightNodes = [[SKShapeNode]]()
+    private var candidateNodes = [[[SKLabelNode]]]()
     private var selectionNode: SKShapeNode?
+    private var invalidOverlay: SKLabelNode?
 
-    // Gameplay timer
+    // Keypad nodes
+    private var padNode: SKNode?
+    private var digitLabels = [Int: SKLabelNode]()
+    private var digitBackgrounds = [Int: SKShapeNode]()
+    private var pencilLabel: SKLabelNode?
+    private var copyPasteLabel: SKLabelNode?
+
+    // Timer
     private var timerLabel: SKLabelNode?
     private var difficultyLabel: SKLabelNode?
     private var timer: Timer?
-    private var elapsedSeconds: Int = 0
-    private var currentDifficulty: Int = 0
-    // Board generation overlay
+
+    // Popups
+    private var startupOverlay: SKNode?
+    private var difficultyOverlay: SKNode?
     private var generatingOverlay: SKNode?
-    // Settings
     private var settingsOverlay: SKNode?
+    private var endPopup: SKNode?
+
+    // Settings
     private var autoPencilMarkCompletion = true
     private var isDarkMode = false
+    private var isSetUp = false
+
+    private enum SettingsKey {
+        static let autoPencil = "autoPencilMarkCompletion"
+        static let darkMode = "isDarkMode"
+    }
+
+    // MARK: Layout
+
+    /// Vertical space reserved at the bottom for the keypad.
+    private let keypadHeight: CGFloat = 140
+    /// Vertical space reserved at the top for the timer and difficulty labels.
+    private let headerHeight: CGFloat = 135
+    private let boardMargin: CGFloat = 20
+
+    /// The square the board occupies, fitted between the header and the keypad.
+    private var boardFrame: CGRect {
+        let bottom = keypadHeight + boardMargin / 2
+        let top = size.height - headerHeight - boardMargin / 2
+        let availableHeight = max(0, top - bottom)
+        let side = max(0, min(size.width - 2 * boardMargin, availableHeight))
+        return CGRect(x: (size.width - side) / 2,
+                      y: bottom + (availableHeight - side) / 2,
+                      width: side,
+                      height: side)
+    }
+
+    private var sceneCenter: CGPoint { CGPoint(x: size.width / 2, y: size.height / 2) }
+
+    /// True while any popup is on screen; taps behind it are ignored.
+    private var isModalActive: Bool {
+        startupOverlay != nil || difficultyOverlay != nil || generatingOverlay != nil
+            || settingsOverlay != nil || endPopup != nil
+    }
+
+    // MARK: Theme colors
+
+    private var textColor: SKColor { isDarkMode ? .white : .black }
+    private var accentColor: SKColor { isDarkMode ? SKColor(red: 0.45, green: 0.7, blue: 1.0, alpha: 1) : .blue }
+    private var userValueColor: SKColor {
+        isDarkMode ? SKColor(red: 0.45, green: 0.85, blue: 0.45, alpha: 1) : SKColor(red: 0.0, green: 0.45, blue: 0.0, alpha: 1)
+    }
+    private var boardFillColor: SKColor { isDarkMode ? SKColor(white: 0.18, alpha: 1) : SKColor(white: 0.95, alpha: 1) }
+    private var highlightColor: SKColor {
+        isDarkMode ? SKColor(red: 0.55, green: 0.45, blue: 0.1, alpha: 0.7) : SKColor(red: 1.0, green: 0.95, blue: 0.5, alpha: 0.6)
+    }
+    private var keyFillColor: SKColor { isDarkMode ? SKColor(white: 0.3, alpha: 1) : SKColor(white: 0.9, alpha: 1) }
+    private var keyDisabledFillColor: SKColor { isDarkMode ? SKColor(white: 0.22, alpha: 1) : SKColor(white: 0.85, alpha: 1) }
+    private var keyDisabledTextColor: SKColor { isDarkMode ? SKColor(white: 0.45, alpha: 1) : SKColor(white: 0.6, alpha: 1) }
+    private var keyPencilFillColor: SKColor {
+        isDarkMode ? SKColor(red: 0.2, green: 0.3, blue: 0.5, alpha: 1) : SKColor(red: 0.9, green: 0.95, blue: 1.0, alpha: 1)
+    }
+
+    // MARK: Lifecycle
 
     override func didMove(to view: SKView) {
-        // Load settings first
         loadSettings()
-        
         backgroundColor = isDarkMode ? .darkGray : .white
-
-        // initialize arrays
-        board = Array(repeating: Array(repeating: 0, count: gridSize), count: gridSize)
-        given = Array(repeating: Array(repeating: false, count: gridSize), count: gridSize)
-        userFilled = Array(repeating: Array(repeating: false, count: gridSize), count: gridSize)
-        labels = Array(repeating: Array(repeating: nil, count: gridSize), count: gridSize)
-        highlightNodes = Array(repeating: Array(repeating: nil, count: gridSize), count: gridSize)
-        candidates = Array(repeating: Array(repeating: Set<Int>(), count: gridSize), count: gridSize)
-        candidateNodes = Array(repeating: Array(repeating: [SKLabelNode](), count: gridSize), count: gridSize)
-
         addChild(boardNode)
+        isSetUp = true
+        relayout()
 
-        buildVisualBoard()
-        buildKeypad()
-        setupTimerLabel()
-
-        // If there's a saved game, prompt the user to resume or start new. Otherwise ask difficulty and start a new puzzle.
-        if hasSavedGame() {
+        // If there's a saved game, prompt the user to resume or start new. Otherwise ask difficulty.
+        if SudokuGame.hasSave() {
             showStartupOverlay()
         } else {
             showDifficultyOverlay()
         }
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let t = touches.first else { return }
-        let loc = t.location(in: self)
-        // schedule long-press to copy or paste candidates depending on copyMode
-        if let cell = cellAt(point: loc) {
-            let r = cell.r
-            let c = cell.c
-            longPressWorkItem?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                if !self.copyMode {
-                    // Copy mode: copy candidates from this cell (only if eligible for pencil marks)
-                    // Eligible cells: empty cells that are not given and not user-filled
-                    if self.board[r][c] == 0 && !self.given[r][c] && !self.userFilled[r][c] {
-                        self.candidateClipboard = self.candidates[r][c]
-                        // show copied overlay
-                        let copyLabel = SKLabelNode(fontNamed: "AvenirNext-Bold")
-                        copyLabel.text = "Copied"
-                        copyLabel.fontSize = 18
-                        copyLabel.fontColor = .black
-                        if let lbl = self.labels[r][c] {
-                            copyLabel.position = CGPoint(x: lbl.position.x, y: lbl.position.y + 30)
-                        } else {
-                            copyLabel.position = loc
-                        }
-                        copyLabel.zPosition = 40
-                        self.addChild(copyLabel)
-                        copyLabel.run(SKAction.sequence([SKAction.fadeIn(withDuration: 0.05), SKAction.wait(forDuration: 1.0), SKAction.fadeOut(withDuration: 0.2), SKAction.removeFromParent()]))
-                    }
-                } else {
-                    // Paste mode: paste clipboard into this cell (if allowed)
-                    if let clip = self.candidateClipboard, self.pencilMode, !self.given[r][c], !self.userFilled[r][c] {
-                        self.candidates[r][c] = clip
-                        // refresh full board visuals so main label and small candidates are in sync
-                        self.drawNumbers()
-                        // auto-promote any singletons created
-                        self.autoPromoteSingles()
-                        self.saveGame()
-                        // show pasted overlay
-                        let pasteLabel = SKLabelNode(fontNamed: "AvenirNext-Bold")
-                        pasteLabel.text = "Pasted"
-                        pasteLabel.fontSize = 18
-                        pasteLabel.fontColor = .black
-                        if let lbl = self.labels[r][c] {
-                            pasteLabel.position = CGPoint(x: lbl.position.x, y: lbl.position.y + 30)
-                        } else {
-                            pasteLabel.position = loc
-                        }
-                        pasteLabel.zPosition = 40
-                        self.addChild(pasteLabel)
-                        pasteLabel.run(SKAction.sequence([SKAction.fadeIn(withDuration: 0.05), SKAction.wait(forDuration: 1.0), SKAction.fadeOut(withDuration: 0.2), SKAction.removeFromParent()]))
-                    }
-                }
-            }
-            longPressWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    override func willMove(from view: SKView) {
+        super.willMove(from: view)
+        stopTimer()
+    }
+
+    override func didChangeSize(_ oldSize: CGSize) {
+        super.didChangeSize(oldSize)
+        guard isSetUp, size.width > 0, size.height > 0 else { return }
+        relayout()
+    }
+
+    /// Rebuilds every size- or theme-dependent node and re-centers open popups.
+    private func relayout() {
+        buildBoard()
+        buildKeypad()
+        setupTimerLabels()
+        refreshBoard()
+        for overlay in [startupOverlay, difficultyOverlay, generatingOverlay, settingsOverlay, endPopup] {
+            overlay?.position = sceneCenter
         }
     }
 
-    func buildVisualBoard() {
+    private func applyTheme() {
+        backgroundColor = isDarkMode ? .darkGray : .white
+        relayout()
+    }
+
+    // MARK: Board drawing
+
+    private func buildBoard() {
         boardNode.removeAllChildren()
-        let margin: CGFloat = 20
-        let size = min(self.size.width, self.size.height) - 2 * margin
-        let origin = CGPoint(x: (self.size.width - size) / 2, y: (self.size.height - size) / 2 + 40)
-        let cellSize = size / CGFloat(gridSize)
+        let frame = boardFrame
+        let origin = frame.origin
+        let side = frame.width
+        let cellSize = side / CGFloat(gridSize)
 
         // background square
-        let bg = SKShapeNode(rect: CGRect(x: origin.x, y: origin.y, width: size, height: size), cornerRadius: 4)
-        bg.fillColor = SKColor(white: 0.95, alpha: 1)
-        bg.strokeColor = .black
+        let bg = SKShapeNode(rect: frame, cornerRadius: 4)
+        bg.fillColor = boardFillColor
+        bg.strokeColor = textColor
         bg.lineWidth = 2
         boardNode.addChild(bg)
 
-        // grid lines
+        // grid lines (thicker every third line)
         for i in 0...gridSize {
-            let x = origin.x + CGFloat(i) * cellSize
-            let pathV = CGMutablePath()
-            pathV.move(to: CGPoint(x: x, y: origin.y))
-            pathV.addLine(to: CGPoint(x: x, y: origin.y + size))
-            let lineV = SKShapeNode(path: pathV)
-            lineV.strokeColor = .black
-            lineV.lineWidth = (i % 3 == 0) ? 3 : 1
-            boardNode.addChild(lineV)
-
-            let y = origin.y + CGFloat(i) * cellSize
-            let pathH = CGMutablePath()
-            pathH.move(to: CGPoint(x: origin.x, y: y))
-            pathH.addLine(to: CGPoint(x: origin.x + size, y: y))
-            let lineH = SKShapeNode(path: pathH)
-            lineH.strokeColor = .black
-            lineH.lineWidth = (i % 3 == 0) ? 3 : 1
-            boardNode.addChild(lineH)
+            let offset = CGFloat(i) * cellSize
+            for (start, end) in [
+                (CGPoint(x: origin.x + offset, y: origin.y), CGPoint(x: origin.x + offset, y: origin.y + side)),
+                (CGPoint(x: origin.x, y: origin.y + offset), CGPoint(x: origin.x + side, y: origin.y + offset)),
+            ] {
+                let path = CGMutablePath()
+                path.move(to: start)
+                path.addLine(to: end)
+                let line = SKShapeNode(path: path)
+                line.strokeColor = textColor
+                line.lineWidth = (i % 3 == 0) ? 3 : 1
+                boardNode.addChild(line)
+            }
         }
 
-        // labels and highlight backgrounds
+        // per-cell highlight, value label, and 3×3 pencil-mark labels
+        labels = []
+        highlightNodes = []
+        candidateNodes = []
         for r in 0..<gridSize {
+            var labelRow = [SKLabelNode]()
+            var highlightRow = [SKShapeNode]()
+            var candidateRow = [[SKLabelNode]]()
             for c in 0..<gridSize {
-                let x = origin.x + CGFloat(c) * cellSize + cellSize/2
-                let y = origin.y + CGFloat(gridSize - 1 - r) * cellSize + cellSize/2
-                // highlight background (behind label)
+                let center = CGPoint(x: origin.x + CGFloat(c) * cellSize + cellSize / 2,
+                                     y: origin.y + CGFloat(gridSize - 1 - r) * cellSize + cellSize / 2)
+
                 let hl = SKShapeNode(rectOf: CGSize(width: cellSize - 6, height: cellSize - 6), cornerRadius: 3)
-                hl.fillColor = SKColor(red: 1.0, green: 0.95, blue: 0.5, alpha: 0.6)
+                hl.fillColor = highlightColor
                 hl.strokeColor = .clear
-                hl.position = CGPoint(x: x, y: y)
+                hl.position = center
                 hl.isHidden = true
                 hl.zPosition = 0
                 boardNode.addChild(hl)
-                highlightNodes[r][c] = hl
+                highlightRow.append(hl)
 
                 let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
                 label.fontSize = cellSize * 0.5
-                label.fontColor = .black
                 label.verticalAlignmentMode = .center
                 label.horizontalAlignmentMode = .center
-                label.position = CGPoint(x: x, y: y)
+                label.position = center
                 label.zPosition = 1
                 boardNode.addChild(label)
-                labels[r][c] = label
+                labelRow.append(label)
 
-                // candidate small labels (3x3)
                 var smalls = [SKLabelNode]()
-                let smallFont = cellSize * 0.20
-                let offset = cellSize * 0.28
+                let spacing = cellSize * 0.28 / 1.1
                 for i in 0..<9 {
-                    let sr = i / 3
-                    let sc = i % 3
-                    let dx = CGFloat(sc - 1) * offset / 1.1
-                    let dy = CGFloat(1 - sr) * offset / 1.1
                     let sLabel = SKLabelNode(fontNamed: "AvenirNext-Regular")
-                    sLabel.fontSize = smallFont
-                    sLabel.fontColor = .black
+                    sLabel.fontSize = cellSize * 0.20
+                    sLabel.fontColor = textColor
                     sLabel.verticalAlignmentMode = .center
                     sLabel.horizontalAlignmentMode = .center
-                    sLabel.position = CGPoint(x: x + dx, y: y + dy)
+                    sLabel.position = CGPoint(x: center.x + CGFloat(i % 3 - 1) * spacing,
+                                              y: center.y + CGFloat(1 - i / 3) * spacing)
                     sLabel.zPosition = 0.9
-                    sLabel.text = ""
                     boardNode.addChild(sLabel)
                     smalls.append(sLabel)
                 }
-                candidateNodes[r][c] = smalls
+                candidateRow.append(smalls)
             }
+            labels.append(labelRow)
+            highlightNodes.append(highlightRow)
+            candidateNodes.append(candidateRow)
         }
 
-        // selection node
-        selectionNode = SKShapeNode(rectOf: CGSize(width: cellSize - 4, height: cellSize - 4), cornerRadius: 3)
-        selectionNode?.strokeColor = .blue
-        selectionNode?.lineWidth = 3
-        selectionNode?.isHidden = true
-        selectionNode?.zPosition = 2
-        boardNode.addChild(selectionNode!)
+        // selection outline (restored if a cell was already selected before the rebuild)
+        let selection = SKShapeNode(rectOf: CGSize(width: cellSize - 4, height: cellSize - 4), cornerRadius: 3)
+        selection.strokeColor = accentColor
+        selection.lineWidth = 3
+        selection.zPosition = 2
+        if let s = selectedCell {
+            selection.position = labels[s.r][s.c].position
+            selection.isHidden = false
+        } else {
+            selection.isHidden = true
+        }
+        boardNode.addChild(selection)
+        selectionNode = selection
     }
 
-    func drawNumbers() {
+    /// Syncs every board and keypad node with the game state.
+    private func refreshBoard() {
         for r in 0..<gridSize {
             for c in 0..<gridSize {
-                let val = board[r][c]
-                if let lbl = labels[r][c] {
-                    lbl.text = val == 0 ? "" : "\(val)"
-                    lbl.fontColor = given[r][c] ? .black : SKColor(red: 0.0, green: 0.45, blue: 0.0, alpha: 1)
+                let value = game.board[r][c]
+                labels[r][c].text = value == 0 ? "" : "\(value)"
+                labels[r][c].fontColor = game.given[r][c] ? textColor : userValueColor
+                // pencil marks are hidden once the cell has a value
+                let marks = value == 0 ? game.candidates[r][c] : []
+                for (i, node) in candidateNodes[r][c].enumerated() {
+                    node.text = marks.contains(i + 1) ? "\(i + 1)" : ""
                 }
-                // update candidate display
-                updateCandidateDisplay(row: r, col: c)
             }
         }
-        // keep highlights in sync with selection
-        if let s = selectedCell {
-            let val = board[s.r][s.c]
-            updateHighlights(for: val == 0 ? nil : val)
-        } else {
-            updateHighlights(for: nil)
-        }
-        // update keypad visuals if in pencil mode or after changes
-        updateKeypadForPencilSelection()
+        updateHighlights()
+        updateKeypad()
     }
 
-    func updateCandidateDisplay(row: Int, col: Int) {
-        // hide candidates if final value present
-        let val = board[row][col]
-        let nodes = candidateNodes[row][col]
-        // always keep the main (large) label in sync
-        if let main = labels[row][col] {
-            main.text = val == 0 ? "" : "\(val)"
-        }
-        if val != 0 {
-            for node in nodes { node.text = "" }
-            return
-        }
-        let set = candidates[row][col]
-        for i in 0..<9 {
-            let d = i + 1
-            if set.contains(d) {
-                nodes[i].text = "\(d)"
-            } else {
-                nodes[i].text = ""
+    /// Highlights every cell containing, or pencil-marked with, the selected cell's value.
+    private func updateHighlights() {
+        let value = selectedCell.map { game.board[$0.r][$0.c] } ?? 0
+        for r in 0..<gridSize {
+            for c in 0..<gridSize {
+                highlightNodes[r][c].isHidden = value == 0
+                    || !(game.board[r][c] == value || game.candidates[r][c].contains(value))
             }
         }
     }
 
-    func cellAt(point: CGPoint) -> (r: Int, c: Int)? {
-        let margin: CGFloat = 20
-        let size = min(self.size.width, self.size.height) - 2 * margin
-        let origin = CGPoint(x: (self.size.width - size) / 2, y: (self.size.height - size) / 2 + 40)
-        let cellSize = size / CGFloat(gridSize)
+    private func cellAt(point: CGPoint) -> (r: Int, c: Int)? {
+        let frame = boardFrame
+        guard frame.width > 0, frame.contains(point) else { return nil }
+        let cellSize = frame.width / CGFloat(gridSize)
+        let c = Int((point.x - frame.minX) / cellSize)
+        let r = gridSize - 1 - Int((point.y - frame.minY) / cellSize)
+        guard (0..<gridSize).contains(r), (0..<gridSize).contains(c) else { return nil }
+        return (r, c)
+    }
 
-        if point.x < origin.x || point.x > origin.x + size || point.y < origin.y || point.y > origin.y + size { return nil }
-        let c = Int((point.x - origin.x) / cellSize)
-        let r = gridSize - 1 - Int((point.y - origin.y) / cellSize)
-        if r >= 0 && r < gridSize && c >= 0 && c < gridSize {
-            return (r, c)
+    // MARK: Touch handling
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelLongPress()
+        guard !isModalActive, let t = touches.first else { return }
+        let loc = t.location(in: self)
+        guard let cell = cellAt(point: loc) else { return }
+        // schedule long-press to copy or paste pencil marks depending on copyMode
+        longPressStart = loc
+        longPressTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.handleLongPress(row: cell.r, col: cell.c)
         }
-        return nil
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // A drag isn't a long-press: cancel once the finger moves away from where it started.
+        guard let start = longPressStart, let t = touches.first else { return }
+        let loc = t.location(in: self)
+        if hypot(loc.x - start.x, loc.y - start.y) > 10 {
+            cancelLongPress()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelLongPress()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // cancel any pending long-press
-        longPressWorkItem?.cancel()
-        longPressWorkItem = nil
-
+        cancelLongPress()
         guard let t = touches.first else { return }
         let loc = t.location(in: self)
 
-        // Resolve frontmost node at touch
-        let node = atPoint(loc)
-        if let name = node.name {
-            // Startup overlay buttons
-            if name == "resume_btn" {
-                if loadGame() {
-                    drawNumbers()
-                    updateKeypadAvailability()
-                    startTimer()
-                }
-                removeStartupOverlay()
-                return
-            }
-            if name == "new_btn" {
-                removeStartupOverlay()
-                showDifficultyOverlay()
-                return
-            }
-
-            // Win popup tapped -> prompt for difficulty for a new game
-            if name == "win_popup" {
-                winPopup?.removeFromParent()
-                winPopup = nil
-                gameWon = false
-                showDifficultyOverlay()
-                return
-            }
-
-            // keypad and buttons
-            if name.hasPrefix("key_") {
-                let part = String(name.dropFirst(4))
-                if part == "clear" {
-                    if let s = selectedCell {
-                        if !given[s.r][s.c] {
-                            board[s.r][s.c] = 0
-                            drawNumbers()
-                            updateKeypadAvailability()
-                            saveGame()
-                        }
-                    }
-                } else if part == "solve" {
-                    // reveal solution
-                    if solve(&board) {
-                        drawNumbers()
-                        updateKeypadAvailability()
-                        saveGame()
-                        checkWin()
-                    }
-                } else if part == "settings" {
-                    showSettingsOverlay()
-                } else if part == "pencil" {
-                    // toggle pencil mode
-                    pencilMode.toggle()
-                    if let p = keypadLabels[0] {
-                        p.text = pencilMode ? "Pencil:On" : "Pencil:Off"
-                        p.fontColor = pencilMode ? .blue : (isDarkMode ? .white : .black)
-                    }
-                    // if we just turned pencil mode on and a non-given final is selected, convert it to candidates
-                    if pencilMode, let s = selectedCell, board[s.r][s.c] != 0 && !given[s.r][s.c] && !userFilled[s.r][s.c] {
-                        // clear the final value and initialize candidate set for this cell
-                        board[s.r][s.c] = 0
-                        var set = Set<Int>()
-                        for d in 1...9 {
-                            if isValid(d, row: s.r, col: s.c, in: board) {
-                                set.insert(d)
-                            }
-                        }
-                        candidates[s.r][s.c] = set
-                        updateCandidateDisplay(row: s.r, col: s.c)
-                        drawNumbers()
-                        saveGame()
-                    }
-                    updateKeypadForPencilSelection()
-                } else if part == "copy" {
-                    // toggle copy/paste mode
-                    copyMode.toggle()
-                    if let lbl = copyPasteLabel {
-                        lbl.text = copyMode ? "Paste" : "Copy"
-                        lbl.fontColor = copyMode ? .blue : (isDarkMode ? .white : .black)
-                    }
-                } else if let n = Int(part) {
-                    // if number fully placed, ignore taps
-                    if disabledNumbers.contains(n) { return }
-                    guard let s = selectedCell else { return }
-                    // do not allow edits to given cells
-                    if given[s.r][s.c] { return }
-                    if pencilMode {
-                        // toggle candidate in pencil mode
-                        if candidates[s.r][s.c].contains(n) {
-                            candidates[s.r][s.c].remove(n)
-                        } else {
-                            candidates[s.r][s.c].insert(n)
-                        }
-                        // refresh visuals
-                        drawNumbers()
-                        updateKeypadForPencilSelection()
-                        saveGame()
-                    } else {
-                        // immediate final placement
-                        if isValid(n, row: s.r, col: s.c, in: board) {
-                            // ensure move keeps puzzle solvable
-                            var copy = board
-                            copy[s.r][s.c] = n
-                            if fillBoard(&copy) {
-                                board[s.r][s.c] = n
-                                userFilled[s.r][s.c] = true // Mark as user-filled
-                                // auto-eliminate candidates
-                                eliminateDigit(n, atRow: s.r, col: s.c)
-                                drawNumbers()
-                                updateKeypadAvailability()
-                                saveGame()
-                                checkWin()
-                            } else {
-                                if let lbl = labels[s.r][s.c] {
-                                    let orig = lbl.fontColor
-                                    lbl.fontColor = .red
-                                    lbl.run(SKAction.sequence([SKAction.wait(forDuration: 0.3), SKAction.run { lbl.fontColor = orig }]))
-                                    showInvalidOverlay(at: lbl.position)
-                                }
-                            }
-                        } else {
-                            if let lbl = labels[s.r][s.c] {
-                                let orig = lbl.fontColor
-                                lbl.fontColor = .red
-                                lbl.run(SKAction.sequence([SKAction.wait(forDuration: 0.3), SKAction.run { lbl.fontColor = orig }]))
-                                showInvalidOverlay(at: lbl.position)
-                            }
-                        }
-                    }
-                }
-                return
-            }
-            // difficulty buttons
-            if name.hasPrefix("diff_") {
-                if let level = Int(name.split(separator: "_")[1]) {
-                    removeDifficultyOverlay()
-                    startNewGame(difficulty: level)
-                }
-                return
-            }
-
-            // Settings overlay buttons
-            if name == "settings_close" {
-                hideSettingsOverlay()
-                return
-            }
-            if name == "toggle_pencil" {
-                autoPencilMarkCompletion.toggle()
-                saveSettings()
-                hideSettingsOverlay()
-                showSettingsOverlay()
-                return
-            }
-            if name == "theme_light" {
-                isDarkMode = false
-                saveSettings()
-                backgroundColor = .white
-                buildVisualBoard()
-                drawNumbers()
-                let lightColor = SKColor.black
-                timerLabel?.fontColor = lightColor
-                difficultyLabel?.fontColor = lightColor
-                hideSettingsOverlay()
-                showSettingsOverlay()
-                return
-            }
-            if name == "theme_dark" {
-                isDarkMode = true
-                saveSettings()
-                backgroundColor = .darkGray
-                buildVisualBoard()
-                drawNumbers()
-                let darkColor = SKColor.white
-                timerLabel?.fontColor = darkColor
-                difficultyLabel?.fontColor = darkColor
-                hideSettingsOverlay()
-                showSettingsOverlay()
-                return
-            }
+        let button = atPoint(loc).name.flatMap(ButtonID.init(name:))
+        if let button, button.isPopupButton {
+            handlePopupButton(button)
+            return
         }
+        // While a popup is showing, ignore taps on the board and keypad behind it.
+        if isModalActive { return }
+        if let button {
+            handleKeypadButton(button)
+            return
+        }
+        selectCell(at: loc)
+    }
 
-        // board selection
-        if let cell = cellAt(point: loc) {
-            selectedCell = cell
-            if let lbl = labels[cell.r][cell.c] {
-                selectionNode?.position = lbl.position
-                selectionNode?.isHidden = false
-            }
-            // If we're in pencil mode and the selected cell currently has a non-given final value,
-            // convert it to pencil mode by clearing the final value and initializing candidates for that cell.
-            if pencilMode && board[cell.r][cell.c] != 0 && !given[cell.r][cell.c] && !userFilled[cell.r][cell.c] {
-                // clear the final value and initialize candidate set for this cell
-                board[cell.r][cell.c] = 0
-                var s = Set<Int>()
-                for d in 1...9 {
-                    if isValid(d, row: cell.r, col: cell.c, in: board) {
-                        s.insert(d)
-                    }
-                }
-                candidates[cell.r][cell.c] = s
-                updateCandidateDisplay(row: cell.r, col: cell.c)
-                drawNumbers()
-                saveGame()
-            }
-            let val = board[cell.r][cell.c]
-            updateHighlights(for: val == 0 ? nil : val)
-            updateKeypadForPencilSelection()
+    private func cancelLongPress() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        longPressStart = nil
+    }
+
+    private func handleLongPress(row r: Int, col c: Int) {
+        guard !isModalActive else { return }
+        if !copyMode {
+            // Copy pencil marks from an open (empty, non-given, not player-filled) cell.
+            guard game.isOpenCell(row: r, col: c) else { return }
+            candidateClipboard = game.candidates[r][c]
+            showToast("Copied", row: r, col: c)
         } else {
-            selectedCell = nil
-            selectionNode?.isHidden = true
-            updateHighlights(for: nil)
-            updateKeypadForPencilSelection()
+            // Paste pencil marks (pencil mode only), replacing the cell's marks.
+            guard let clip = candidateClipboard, pencilMode, !game.given[r][c], !game.userFilled[r][c] else { return }
+            game.candidates[r][c] = clip
+            if autoPencilMarkCompletion { game.promoteSingleCandidates() }
+            commitChange()
+            showToast("Pasted", row: r, col: c)
         }
     }
 
-    func updateHighlights(for value: Int?) {
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                if let hl = highlightNodes[r][c] {
-                    if let v = value, v != 0 {
-                        // highlight if the final number matches OR if penciled candidate contains it
-                        if board[r][c] == v || candidates[r][c].contains(v) {
-                            hl.isHidden = false
-                        } else {
-                            hl.isHidden = true
-                        }
-                    } else {
-                        hl.isHidden = true
-                    }
-                }
+    private func showToast(_ text: String, row r: Int, col c: Int) {
+        let toast = SKLabelNode(fontNamed: "AvenirNext-Bold")
+        toast.text = text
+        toast.fontSize = 18
+        toast.fontColor = textColor
+        toast.position = CGPoint(x: labels[r][c].position.x, y: labels[r][c].position.y + 30)
+        toast.zPosition = 40
+        addChild(toast)
+        toast.run(SKAction.sequence([SKAction.fadeIn(withDuration: 0.05), SKAction.wait(forDuration: 1.0), SKAction.fadeOut(withDuration: 0.2), SKAction.removeFromParent()]))
+    }
+
+    private func handlePopupButton(_ button: ButtonID) {
+        switch button {
+        case .resume:
+            removeStartupOverlay()
+            if let saved = SudokuGame.loadSave() {
+                game = saved
+                gameOver = false
+                refreshBoard()
+                setupTimerLabels()
+                startTimer()
+            } else {
+                // Saved data was unreadable; start fresh instead of leaving an empty board.
+                SudokuGame.clearSave()
+                showDifficultyOverlay()
             }
+        case .newGame:
+            removeStartupOverlay()
+            showDifficultyOverlay()
+        case .endPopup:
+            endPopup?.removeFromParent()
+            endPopup = nil
+            showDifficultyOverlay()
+        case .difficulty(let level):
+            removeDifficultyOverlay()
+            startNewGame(difficulty: level)
+        case .settingsClose:
+            hideSettingsOverlay()
+        case .toggleAutoPencil:
+            autoPencilMarkCompletion.toggle()
+            saveSettings()
+            showSettingsOverlay()
+        case .themeLight, .themeDark:
+            isDarkMode = (button == .themeDark)
+            saveSettings()
+            applyTheme()
+            showSettingsOverlay()
+        case .digit, .clear, .solve, .settings, .pencil, .copyPaste:
+            break
         }
     }
 
-    func buildKeypad() {
-        // simple numeric keypad at bottom
-        let padNode = SKNode()
-        padNode.position = CGPoint(x: 0, y: 10)
-        addChild(padNode)
+    private func handleKeypadButton(_ button: ButtonID) {
+        switch button {
+        case .digit(let n):
+            handleDigit(n)
+        case .clear:
+            guard let s = selectedCell, !game.given[s.r][s.c] else { return }
+            game.clearValue(row: s.r, col: s.c)
+            refreshBoard()
+            game.save()
+        case .solve:
+            guard game.hasPuzzle else { return }
+            game.revealSolution()
+            refreshBoard()
+            endGame(message: "Solved")
+        case .settings:
+            showSettingsOverlay()
+        case .pencil:
+            togglePencilMode()
+        case .copyPaste:
+            copyMode.toggle()
+            styleModeLabels()
+        case .resume, .newGame, .endPopup, .settingsClose, .toggleAutoPencil, .themeLight, .themeDark, .difficulty:
+            break
+        }
+    }
 
-        let w = self.size.width
+    private func togglePencilMode() {
+        pencilMode.toggle()
+        styleModeLabels()
+        // Turning pencil mode on over a non-player value converts it back into pencil marks.
+        if pencilMode, let s = selectedCell, game.isConvertibleToCandidates(row: s.r, col: s.c) {
+            game.convertToCandidates(row: s.r, col: s.c)
+            refreshBoard()
+            game.save()
+        }
+        updateKeypad()
+    }
+
+    private func handleDigit(_ n: Int) {
+        guard !game.completedDigits.contains(n), let s = selectedCell, !game.given[s.r][s.c] else { return }
+
+        if pencilMode {
+            game.toggleCandidate(n, row: s.r, col: s.c)
+            refreshBoard()
+            game.save()
+        } else if game.place(n, row: s.r, col: s.c) {
+            if autoPencilMarkCompletion { game.promoteSingleCandidates() }
+            commitChange()
+        } else {
+            let label = labels[s.r][s.c]
+            let original = label.fontColor
+            label.fontColor = .red
+            label.run(SKAction.sequence([SKAction.wait(forDuration: 0.3), SKAction.run { label.fontColor = original }]))
+            showInvalidOverlay(at: label.position)
+        }
+    }
+
+    private func selectCell(at loc: CGPoint) {
+        selectedCell = cellAt(point: loc)
+        if let cell = selectedCell {
+            selectionNode?.position = labels[cell.r][cell.c].position
+            selectionNode?.isHidden = false
+            // In pencil mode, a non-player value in the selected cell becomes pencil marks.
+            if pencilMode && game.isConvertibleToCandidates(row: cell.r, col: cell.c) {
+                game.convertToCandidates(row: cell.r, col: cell.c)
+                refreshBoard()
+                game.save()
+            }
+        } else {
+            selectionNode?.isHidden = true
+        }
+        updateHighlights()
+        updateKeypad()
+    }
+
+    /// Redraws, saves, and checks for a win after a move.
+    private func commitChange() {
+        refreshBoard()
+        game.save()
+        if !gameOver && game.isSolved {
+            endGame(message: "You win!")
+        }
+    }
+
+    // MARK: Keypad
+
+    private func buildKeypad() {
+        padNode?.removeFromParent()
+        digitLabels.removeAll()
+        digitBackgrounds.removeAll()
+
+        let pad = SKNode()
+        pad.position = CGPoint(x: 0, y: 10)
+        addChild(pad)
+        padNode = pad
+
+        let w = size.width
         let keySize: CGFloat = min(48, w / 11)
-        // three rows: row1 (pencil/copy-paste), row2 (numbers), row3 (clear/solve)
+        // three rows: row1 (pencil/settings/copy-paste), row2 (digits), row3 (clear/solve)
         let row1Y: CGFloat = 110
         let row2Y: CGFloat = 70
         let row3Y: CGFloat = 20
 
-        // Row 1: Pencil toggle (left), Settings (middle), Paste (right)
-        let pencil = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        pencil.fontSize = 14
-        pencil.fontColor = isDarkMode ? .white : .black
-        pencil.position = CGPoint(x: w * 0.15, y: row1Y)
-        pencil.text = "Pencil:Off"
-        pencil.name = "key_pencil"
-        padNode.addChild(pencil)
-        keypadLabels[0] = pencil
+        func addTextButton(_ text: String, _ button: ButtonID, x: CGFloat, y: CGFloat, fontSize: CGFloat) -> SKLabelNode {
+            let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
+            label.fontSize = fontSize
+            label.fontColor = textColor
+            label.position = CGPoint(x: x, y: y)
+            label.text = text
+            label.name = button.name
+            pad.addChild(label)
+            return label
+        }
 
-        let settings = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        settings.fontSize = 14
-        settings.fontColor = isDarkMode ? .white : .black
-        settings.position = CGPoint(x: w * 0.5, y: row1Y)
-        settings.text = "⚙"
-        settings.name = "key_settings"
-        padNode.addChild(settings)
+        pencilLabel = addTextButton("", .pencil, x: w * 0.15, y: row1Y, fontSize: 14)
+        _ = addTextButton("⚙", .settings, x: w * 0.5, y: row1Y, fontSize: 14)
+        copyPasteLabel = addTextButton("", .copyPaste, x: w * 0.85, y: row1Y, fontSize: 14)
+        styleModeLabels()
 
-        let copyPaste = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        copyPaste.fontSize = 14
-        copyPaste.fontColor = isDarkMode ? .white : .black
-        copyPaste.position = CGPoint(x: w * 0.85, y: row1Y)
-        copyPaste.text = "Copy"
-        copyPaste.name = "key_copy"
-        padNode.addChild(copyPaste)
-        copyPasteLabel = copyPaste
-
-        // Row 2: number keys centered
+        // Row 2: digit keys centered
         let totalWidth = CGFloat(9) * keySize + CGFloat(8) * 8
-        let startX = (w - totalWidth) / 2
-        var x = startX
-        for i in 1...9 {
-            let bg = SKShapeNode(circleOfRadius: keySize/1.6)
-            bg.fillColor = isDarkMode ? SKColor(white: 0.3, alpha: 1) : SKColor(white: 0.9, alpha: 1)
-            bg.strokeColor = isDarkMode ? .white : .black
+        var x = (w - totalWidth) / 2
+        for n in 1...9 {
+            let bg = SKShapeNode(circleOfRadius: keySize / 1.6)
+            bg.fillColor = keyFillColor
+            bg.strokeColor = textColor
             bg.lineWidth = 1
-            bg.position = CGPoint(x: x + keySize/2, y: row2Y)
-            bg.name = "key_\(i)"
-            padNode.addChild(bg)
+            bg.position = CGPoint(x: x + keySize / 2, y: row2Y)
+            bg.name = ButtonID.digit(n).name
+            pad.addChild(bg)
 
-            let lbl = SKLabelNode(fontNamed: "AvenirNext-Bold")
-            lbl.fontSize = keySize * 0.6
-            lbl.fontColor = isDarkMode ? .white : .black
-            lbl.position = CGPoint(x: x + keySize/2, y: row2Y - 2)
-            lbl.name = "key_\(i)"
-            lbl.zPosition = 1
-            lbl.text = "\(i)"
-            padNode.addChild(lbl)
+            let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
+            label.fontSize = keySize * 0.6
+            label.fontColor = textColor
+            label.position = CGPoint(x: x + keySize / 2, y: row2Y - 2)
+            label.name = ButtonID.digit(n).name
+            label.zPosition = 1
+            label.text = "\(n)"
+            pad.addChild(label)
 
-            // store references for enabling/disabling
-            keypadLabels[i] = lbl
-            keypadBGs[i] = bg
-
+            digitLabels[n] = label
+            digitBackgrounds[n] = bg
             x += keySize + 8
         }
 
-        // Row 3: Clear and Solve
-        let clear = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        clear.fontSize = 16
-        clear.fontColor = isDarkMode ? .white : .black
-        clear.position = CGPoint(x: w * 0.33, y: row3Y)
-        clear.text = "Clear"
-        clear.name = "key_clear"
-        padNode.addChild(clear)
-
-        let solve = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        solve.fontSize = 16
-        solve.fontColor = isDarkMode ? .white : .black
-        solve.position = CGPoint(x: w * 0.66, y: row3Y)
-        solve.text = "Solve"
-        solve.name = "key_solve"
-        padNode.addChild(solve)
+        _ = addTextButton("Clear", .clear, x: w * 0.33, y: row3Y, fontSize: 16)
+        _ = addTextButton("Solve", .solve, x: w * 0.66, y: row3Y, fontSize: 16)
     }
 
-    func updateKeypadAvailability() {
-        // count occurrences of each number
-        var counts = Array(repeating: 0, count: 10)
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                let v = board[r][c]
-                if v >= 1 && v <= 9 { counts[v] += 1 }
-            }
-        }
-        disabledNumbers.removeAll()
+    /// Updates the Pencil and Copy/Paste toggle labels to match the current modes.
+    private func styleModeLabels() {
+        pencilLabel?.text = pencilMode ? "Pencil:On" : "Pencil:Off"
+        pencilLabel?.fontColor = pencilMode ? accentColor : textColor
+        copyPasteLabel?.text = copyMode ? "Paste" : "Copy"
+        copyPasteLabel?.fontColor = copyMode ? accentColor : textColor
+    }
+
+    /// Styles digit keys: grayed out when complete, highlighted when pencil-marked in the selected cell.
+    private func updateKeypad() {
+        let completed = game.completedDigits
+        let penciled: Set<Int> = (pencilMode ? selectedCell.map { game.candidates[$0.r][$0.c] } : nil) ?? []
         for n in 1...9 {
-            let done = (counts[n] >= 9)
-            if done {
-                disabledNumbers.insert(n)
-            }
-            if let lbl = keypadLabels[n], let bg = keypadBGs[n] {
-                if done {
-                    // gray out but keep visible
-                    lbl.fontColor = SKColor(white: 0.6, alpha: 1)
-                    bg.fillColor = SKColor(white: 0.85, alpha: 1)
-                    bg.alpha = 0.7
-                } else {
-                    lbl.fontColor = .black
-                    bg.fillColor = SKColor(white: 0.9, alpha: 1)
-                    bg.alpha = 1.0
-                }
-            }
-        }
-        // also refresh pencil-selection highlighting
-        updateKeypadForPencilSelection()
-    }
-
-    func updateKeypadForPencilSelection() {
-        // if in pencil mode and a cell selected, highlight numbers that are penciled in that cell
-        if pencilMode, let s = selectedCell {
-            let set = candidates[s.r][s.c]
-            for n in 1...9 {
-                if let lbl = keypadLabels[n], let bg = keypadBGs[n] {
-                    if disabledNumbers.contains(n) {
-                        // already gray-out for done numbers
-                        lbl.fontColor = SKColor(white: 0.6, alpha: 1)
-                        bg.fillColor = SKColor(white: 0.85, alpha: 1)
-                        bg.alpha = 0.7
-                    } else if set.contains(n) {
-                        // highlight penciled-in numbers for the selected cell
-                        lbl.fontColor = .blue
-                        bg.fillColor = SKColor(red: 0.9, green: 0.95, blue: 1.0, alpha: 1)
-                        bg.alpha = 1.0
-                    } else {
-                        // normal
-                        lbl.fontColor = .black
-                        bg.fillColor = SKColor(white: 0.9, alpha: 1)
-                        bg.alpha = 1.0
-                    }
-                }
-            }
-        } else {
-            // restore normal appearance (respect disabledNumbers)
-            for n in 1...9 {
-                if let lbl = keypadLabels[n], let bg = keypadBGs[n] {
-                    if disabledNumbers.contains(n) {
-                        lbl.fontColor = SKColor(white: 0.6, alpha: 1)
-                        bg.fillColor = SKColor(white: 0.85, alpha: 1)
-                        bg.alpha = 0.7
-                    } else {
-                        lbl.fontColor = .black
-                        bg.fillColor = SKColor(white: 0.9, alpha: 1)
-                        bg.alpha = 1.0
-                    }
-                }
+            guard let label = digitLabels[n], let bg = digitBackgrounds[n] else { continue }
+            if completed.contains(n) {
+                label.fontColor = keyDisabledTextColor
+                bg.fillColor = keyDisabledFillColor
+                bg.alpha = 0.7
+            } else if penciled.contains(n) {
+                label.fontColor = accentColor
+                bg.fillColor = keyPencilFillColor
+                bg.alpha = 1.0
+            } else {
+                label.fontColor = textColor
+                bg.fillColor = keyFillColor
+                bg.alpha = 1.0
             }
         }
     }
 
-    func showInvalidOverlay(at pos: CGPoint) {
+    private func showInvalidOverlay(at pos: CGPoint) {
         invalidOverlay?.removeFromParent()
         let overlay = SKLabelNode(fontNamed: "AvenirNext-Bold")
         overlay.text = "✕"
@@ -706,700 +659,237 @@ class SudokuScene: SKScene {
         overlay.run(SKAction.sequence([SKAction.scale(to: 1.2, duration: 0.08), SKAction.wait(forDuration: 1.4), SKAction.fadeOut(withDuration: 0.3), SKAction.removeFromParent()]))
     }
 
-    // eliminate a placed digit from candidate sets in peers
-    func eliminateDigit(_ d: Int, atRow row: Int, col: Int) {
-        for i in 0..<gridSize {
-            if candidates[row][i].contains(d) {
-                candidates[row][i].remove(d)
-                updateCandidateDisplay(row: row, col: i)
-            }
-            if candidates[i][col].contains(d) {
-                candidates[i][col].remove(d)
-                updateCandidateDisplay(row: i, col: col)
-            }
-        }
-        let br = (row/3)*3
-        let bc = (col/3)*3
-        for r in br..<(br+3) {
-            for c in bc..<(bc+3) {
-                if candidates[r][c].contains(d) {
-                    candidates[r][c].remove(d)
-                    updateCandidateDisplay(row: r, col: c)
-                }
-            }
-        }
-        // clear candidates in the placed cell
-        candidates[row][col].removeAll()
-        updateCandidateDisplay(row: row, col: col)
-        // After eliminations, auto-promote any cells that now have a single candidate
-        autoPromoteSingles()
-    }
+    // MARK: Game flow
 
-    // Auto-promote cells that have exactly one candidate to final numbers.
-    func autoPromoteSingles() {
-        if !autoPencilMarkCompletion { return }
-        var changed = true
-        var promotedAny = false
-        while changed {
-            changed = false
-            for r in 0..<gridSize {
-                for c in 0..<gridSize {
-                    if board[r][c] == 0 && !given[r][c] {
-                        if candidates[r][c].count == 1 {
-                            if let n = candidates[r][c].first {
-                                // Verify this number is valid before promoting
-                                if isValid(n, row: r, col: c, in: board) {
-                                    // promote
-                                    board[r][c] = n
-                                    userFilled[r][c] = true // Mark as user-filled
-                                    // remove this candidate from peers
-                                    candidates[r][c].removeAll()
-                                    eliminateDigit(n, atRow: r, col: c)
-                                    changed = true
-                                    promotedAny = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if promotedAny {
-            // redraw and update state
-            drawNumbers()
-            updateKeypadAvailability()
-            saveGame()
-            checkWin()
-        }
-    }
-
-    func checkWin() {
-        if gameWon { return }
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                if board[r][c] == 0 { return }
-            }
-        }
-        // all filled — verify validity
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                let v = board[r][c]
-                // temporarily clear cell and check validity to avoid false positive against itself
-                var copy = board
-                copy[r][c] = 0
-                if !isValid(v, row: r, col: c, in: copy) { return }
-            }
-        }
-        showWinPopup()
-    }
-
-    func showWinPopup() {
-        gameWon = true
+    private func startNewGame(difficulty: Int) {
         stopTimer()
-        // semi-transparent background
+        showGeneratingOverlay()
+        let removals: Int
+        switch difficulty {
+        case 1: removals = 30
+        case 2: removals = 45
+        default: removals = 55
+        }
+        Task {
+            // Generation can be slow, so run it off the main actor; the scene is updated back here.
+            let puzzle = await Task.detached(priority: .userInitiated) {
+                SudokuSolver.generate(removals: removals)
+            }.value
+
+            game = SudokuGame(puzzle: puzzle, difficulty: difficulty)
+            gameOver = false
+            refreshBoard()
+            game.save()
+            hideGeneratingOverlay()
+            setupTimerLabels()
+            startTimer()
+        }
+    }
+
+    private func endGame(message: String) {
+        gameOver = true
+        stopTimer()
+        SudokuGame.clearSave()
+
         let popup = SKNode()
-        let bg = SKShapeNode(rectOf: CGSize(width: size.width * 0.8, height: 120), cornerRadius: 12)
-        bg.fillColor = SKColor(white: 0.1, alpha: 0.9)
-        bg.strokeColor = .clear
-        bg.position = CGPoint(x: size.width/2, y: size.height/2)
+        let bg = makeOverlayBackground(width: size.width * 0.8, height: 120, fill: SKColor(white: 0.1, alpha: 0.9))
+        bg.name = ButtonID.endPopup.name
         popup.addChild(bg)
-        let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        label.text = "You win!"
-        label.fontSize = 36
-        label.fontColor = .white
-        label.position = bg.position
+        let label = makeOverlayLabel(message, fontSize: 36, at: .zero, button: .endPopup)
+        label.verticalAlignmentMode = .center
         popup.addChild(label)
         popup.zPosition = 50
+        popup.position = sceneCenter
+        popup.name = ButtonID.endPopup.name
         addChild(popup)
-        winPopup = popup
-        popup.name = "win_popup"
-        bg.name = "win_popup"
-        label.name = "win_popup"
-        // clear saved game when finished
-        clearSavedGame()
+        endPopup = popup
         popup.setScale(0.5)
         popup.run(SKAction.sequence([SKAction.scale(to: 1.05, duration: 0.18), SKAction.scale(to: 1.0, duration: 0.08)]))
     }
 
-    // MARK: - Persistence
-    func boardToString() -> String {
-        var s = ""
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                s.append(String(board[r][c]))
-            }
-        }
-        return s
-    }
+    // MARK: Settings
 
-    func candidatesToString() -> String {
-        // serialize each cell as 9 chars of 0/1 for digits 1..9
-        var s = ""
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                for d in 1...9 {
-                    s.append(candidates[r][c].contains(d) ? "1" : "0")
-                }
-            }
-        }
-        return s
-    }
-
-    func stringToCandidates(_ s: String) -> [[Set<Int>]]? {
-        let expected = gridSize * gridSize * 9
-        guard s.count == expected else { return nil }
-        var res = Array(repeating: Array(repeating: Set<Int>(), count: gridSize), count: gridSize)
-        var idx = s.startIndex
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                for d in 1...9 {
-                    let ch = s[idx]
-                    if ch == "1" { res[r][c].insert(d) }
-                    idx = s.index(after: idx)
-                }
-            }
-        }
-        return res
-    }
-
-    func stringToBoard(_ s: String) -> [[Int]]? {
-        guard s.count == gridSize * gridSize else { return nil }
-        var b = Array(repeating: Array(repeating: 0, count: gridSize), count: gridSize)
-        for (i, ch) in s.enumerated() {
-            let r = i / gridSize
-            let c = i % gridSize
-            if let v = Int(String(ch)) {
-                b[r][c] = v
-            } else { return nil }
-        }
-        return b
-    }
-
-    func givenToString() -> String {
-        var s = ""
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                s.append(given[r][c] ? "1" : "0")
-            }
-        }
-        return s
-    }
-
-    func stringToGiven(_ s: String) -> [[Bool]]? {
-        guard s.count == gridSize * gridSize else { return nil }
-        var g = Array(repeating: Array(repeating: false, count: gridSize), count: gridSize)
-        for (i, ch) in s.enumerated() {
-            let r = i / gridSize
-            let c = i % gridSize
-            if ch == "1" { g[r][c] = true } else if ch == "0" { g[r][c] = false } else { return nil }
-        }
-        return g
-    }
-
-    func saveGame() {
+    private func loadSettings() {
         let defaults = UserDefaults.standard
-        defaults.set(boardToString(), forKey: "sudoku_board")
-        defaults.set(givenToString(), forKey: "sudoku_given")
-        defaults.set(candidatesToString(), forKey: "sudoku_candidates")
-        defaults.synchronize()
+        // Without registered defaults, bool(forKey:) returns false for settings never saved.
+        defaults.register(defaults: [SettingsKey.autoPencil: true, SettingsKey.darkMode: false])
+        autoPencilMarkCompletion = defaults.bool(forKey: SettingsKey.autoPencil)
+        isDarkMode = defaults.bool(forKey: SettingsKey.darkMode)
     }
 
-    func loadGame() -> Bool {
+    private func saveSettings() {
         let defaults = UserDefaults.standard
-        guard let bstr = defaults.string(forKey: "sudoku_board"), let gstr = defaults.string(forKey: "sudoku_given") else { return false }
-        if let b = stringToBoard(bstr), let g = stringToGiven(gstr) {
-            board = b
-            given = g
-            // userFilled is initialized based on board state (any non-zero, non-given cell)
-            userFilled = Array(repeating: Array(repeating: false, count: gridSize), count: gridSize)
-            for r in 0..<gridSize {
-                for c in 0..<gridSize {
-                    if board[r][c] != 0 && !given[r][c] {
-                        userFilled[r][c] = true
-                    }
-                }
-            }
-            if let cstr = defaults.string(forKey: "sudoku_candidates"), let cs = stringToCandidates(cstr) {
-                candidates = cs
-            } else {
-                // start with blank candidates when no saved candidates exist
-                candidates = Array(repeating: Array(repeating: Set<Int>(), count: gridSize), count: gridSize)
-            }
-            return true
-        }
-        return false
+        defaults.set(autoPencilMarkCompletion, forKey: SettingsKey.autoPencil)
+        defaults.set(isDarkMode, forKey: SettingsKey.darkMode)
     }
 
-    func hasSavedGame() -> Bool {
-        let defaults = UserDefaults.standard
-        return defaults.string(forKey: "sudoku_board") != nil && defaults.string(forKey: "sudoku_given") != nil
+    // MARK: Popups
+    // Each popup is built around (0, 0) and positioned at the scene center, so relayout() can re-center it.
+
+    private func makeOverlayBackground(width: CGFloat, height: CGFloat, fill: SKColor) -> SKShapeNode {
+        let bg = SKShapeNode(rectOf: CGSize(width: width, height: height), cornerRadius: 12)
+        bg.fillColor = fill
+        bg.strokeColor = .clear
+        return bg
     }
 
-    func clearSavedGame() {
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: "sudoku_board")
-        defaults.removeObject(forKey: "sudoku_given")
-        defaults.removeObject(forKey: "sudoku_candidates")
-        defaults.synchronize()
+    private func makeOverlayLabel(_ text: String, fontSize: CGFloat, at position: CGPoint, button: ButtonID? = nil) -> SKLabelNode {
+        let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
+        label.text = text
+        label.fontSize = fontSize
+        label.fontColor = .white
+        label.position = position
+        label.name = button?.name
+        return label
     }
 
-    // MARK: - Settings
-    func loadSettings() {
-        let defaults = UserDefaults.standard
-        autoPencilMarkCompletion = defaults.bool(forKey: "autoPencilMarkCompletion") // false by default
-        isDarkMode = defaults.bool(forKey: "isDarkMode") // false by default
-        if isDarkMode {
-            backgroundColor = .darkGray
-        }
+    private func presentOverlay(_ overlay: SKNode, zPosition: CGFloat) {
+        overlay.zPosition = zPosition
+        overlay.position = sceneCenter
+        addChild(overlay)
     }
 
-    func saveSettings() {
-        let defaults = UserDefaults.standard
-        defaults.set(autoPencilMarkCompletion, forKey: "autoPencilMarkCompletion")
-        defaults.set(isDarkMode, forKey: "isDarkMode")
-        defaults.synchronize()
-    }
-
-    // MARK: - Startup overlay
-    private var startupOverlay: SKNode?
-    func showStartupOverlay() {
+    private func showStartupOverlay() {
         startupOverlay?.removeFromParent()
         let overlay = SKNode()
-        let bg = SKShapeNode(rectOf: CGSize(width: size.width * 0.9, height: 160), cornerRadius: 12)
-        bg.fillColor = SKColor(white: 0.0, alpha: 0.7)
-        bg.strokeColor = .clear
-        bg.position = CGPoint(x: size.width/2, y: size.height/2)
-        overlay.addChild(bg)
-
-        let title = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        title.text = "Resume saved game?"
-        title.fontSize = 22
-        title.fontColor = .white
-        title.position = CGPoint(x: bg.position.x, y: bg.position.y + 30)
-        overlay.addChild(title)
-
-        let resume = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        resume.text = "Resume"
-        resume.fontSize = 18
-        resume.fontColor = .white
-        resume.position = CGPoint(x: bg.position.x - 60, y: bg.position.y - 25)
-        resume.name = "resume_btn"
-        overlay.addChild(resume)
-
-        let newg = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        newg.text = "New Game"
-        newg.fontSize = 18
-        newg.fontColor = .white
-        newg.position = CGPoint(x: bg.position.x + 60, y: bg.position.y - 25)
-        newg.name = "new_btn"
-        overlay.addChild(newg)
-
-        overlay.zPosition = 60
-        addChild(overlay)
+        overlay.addChild(makeOverlayBackground(width: size.width * 0.9, height: 160, fill: SKColor(white: 0.0, alpha: 0.7)))
+        overlay.addChild(makeOverlayLabel("Resume saved game?", fontSize: 22, at: CGPoint(x: 0, y: 30)))
+        overlay.addChild(makeOverlayLabel("Resume", fontSize: 18, at: CGPoint(x: -60, y: -25), button: .resume))
+        overlay.addChild(makeOverlayLabel("New Game", fontSize: 18, at: CGPoint(x: 60, y: -25), button: .newGame))
+        presentOverlay(overlay, zPosition: 60)
         startupOverlay = overlay
     }
 
-    func removeStartupOverlay() {
+    private func removeStartupOverlay() {
         startupOverlay?.removeFromParent()
         startupOverlay = nil
-        bringTimerToFront()
     }
 
-    // Difficulty selection overlay
-    private var difficultyOverlay: SKNode?
-    func showDifficultyOverlay() {
+    private func showDifficultyOverlay() {
         difficultyOverlay?.removeFromParent()
         let overlay = SKNode()
-        let bg = SKShapeNode(rectOf: CGSize(width: size.width * 0.9, height: 220), cornerRadius: 12)
-        bg.fillColor = SKColor(white: 0.0, alpha: 0.7)
-        bg.strokeColor = .clear
-        bg.position = CGPoint(x: size.width/2, y: size.height/2)
-        overlay.addChild(bg)
-
-        let title = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        title.text = "Pick difficulty"
-        title.fontSize = 22
-        title.fontColor = .white
-        title.position = CGPoint(x: bg.position.x, y: bg.position.y + 40)
-        overlay.addChild(title)
-
-        let easy = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        easy.text = "1 - Easy"
-        easy.fontSize = 18
-        easy.fontColor = .white
-        easy.position = CGPoint(x: bg.position.x, y: bg.position.y + 8)
-        easy.name = "diff_1"
-        overlay.addChild(easy)
-
-        let med = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        med.text = "2 - Medium"
-        med.fontSize = 18
-        med.fontColor = .white
-        med.position = CGPoint(x: bg.position.x, y: bg.position.y - 22)
-        med.name = "diff_2"
-        overlay.addChild(med)
-
-        let hard = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        hard.text = "3 - Hard"
-        hard.fontSize = 18
-        hard.fontColor = .white
-        hard.position = CGPoint(x: bg.position.x, y: bg.position.y - 52)
-        hard.name = "diff_3"
-        overlay.addChild(hard)
-
-        overlay.zPosition = 60
-        addChild(overlay)
+        overlay.addChild(makeOverlayBackground(width: size.width * 0.9, height: 220, fill: SKColor(white: 0.0, alpha: 0.7)))
+        overlay.addChild(makeOverlayLabel("Pick difficulty", fontSize: 22, at: CGPoint(x: 0, y: 40)))
+        overlay.addChild(makeOverlayLabel("1 - Easy", fontSize: 18, at: CGPoint(x: 0, y: 8), button: .difficulty(1)))
+        overlay.addChild(makeOverlayLabel("2 - Medium", fontSize: 18, at: CGPoint(x: 0, y: -22), button: .difficulty(2)))
+        overlay.addChild(makeOverlayLabel("3 - Hard", fontSize: 18, at: CGPoint(x: 0, y: -52), button: .difficulty(3)))
+        presentOverlay(overlay, zPosition: 60)
         difficultyOverlay = overlay
     }
 
-    func removeDifficultyOverlay() {
+    private func removeDifficultyOverlay() {
         difficultyOverlay?.removeFromParent()
         difficultyOverlay = nil
-        bringTimerToFront()
     }
 
-    func startNewGame(difficulty: Int) {
-        currentDifficulty = difficulty
-        showGeneratingOverlay()
-        stopTimer()
-        // Board generation can be slow, so do it asynchronously
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let removals: Int
-            switch difficulty {
-            case 1: removals = 30
-            case 2: removals = 45
-            default: removals = 55
-            }
-            self.generateUniquePuzzle(removals: removals)
-            self.candidates = Array(repeating: Array(repeating: Set<Int>(), count: self.gridSize), count: self.gridSize)
-            DispatchQueue.main.async {
-                self.drawNumbers()
-                self.updateKeypadAvailability()
-                self.saveGame()
-                self.hideGeneratingOverlay()
-                self.setupTimerLabel()
-                self.startTimer()
-                // Highlight a random number on the board
-                let randomNumber = Int.random(in: 1...9)
-                self.updateHighlights(for: randomNumber)
-            }
-        }
+    private func showGeneratingOverlay() {
+        generatingOverlay?.removeFromParent()
+        let overlay = SKNode()
+        overlay.addChild(makeOverlayBackground(width: size.width * 0.7, height: 80, fill: SKColor(white: 0.0, alpha: 0.7)))
+        let label = makeOverlayLabel("Generating board...", fontSize: 22, at: .zero)
+        label.verticalAlignmentMode = .center
+        overlay.addChild(label)
+        presentOverlay(overlay, zPosition: 100)
+        generatingOverlay = overlay
     }
 
-    func recomputeAllCandidates() {
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                if board[r][c] == 0 {
-                    var s = Set<Int>()
-                    for d in 1...9 {
-                        if isValid(d, row: r, col: c, in: board) {
-                            s.insert(d)
-                        }
-                    }
-                    candidates[r][c] = s
-                } else {
-                    candidates[r][c].removeAll()
-                }
-                updateCandidateDisplay(row: r, col: c)
-            }
-        }
+    private func hideGeneratingOverlay() {
+        generatingOverlay?.removeFromParent()
+        generatingOverlay = nil
     }
 
-    // GENERATOR / SOLVER
-    func generatePuzzle(removals: Int) {
-        // create empty, then fill full solution
-        board = Array(repeating: Array(repeating: 0, count: gridSize), count: gridSize)
-        _ = fillBoard(&board)
-        // remember solution
-        // remove numbers
-        var removed = 0
-        given = Array(repeating: Array(repeating: true, count: gridSize), count: gridSize)
-        while removed < removals {
-            let r = Int.random(in: 0..<gridSize)
-            let c = Int.random(in: 0..<gridSize)
-            if board[r][c] != 0 {
-                board[r][c] = 0
-                given[r][c] = false
-                removed += 1
-            }
-        }
+    private func showSettingsOverlay() {
+        settingsOverlay?.removeFromParent()
+        let overlay = SKNode()
+        let fill = isDarkMode ? SKColor(white: 0.2, alpha: 0.95) : SKColor(white: 0.0, alpha: 0.7)
+        overlay.addChild(makeOverlayBackground(width: size.width * 0.85, height: 280, fill: fill))
+        overlay.addChild(makeOverlayLabel("Settings", fontSize: 24, at: CGPoint(x: 0, y: 110)))
+
+        // Pencil mark auto-complete toggle
+        let autoLabel = makeOverlayLabel("Pencil Mark Auto-Complete:", fontSize: 16, at: CGPoint(x: -150, y: 50))
+        autoLabel.horizontalAlignmentMode = .left
+        overlay.addChild(autoLabel)
+
+        let autoToggle = makeOverlayLabel(autoPencilMarkCompletion ? "ON" : "OFF", fontSize: 16,
+                                          at: CGPoint(x: 130, y: 50), button: .toggleAutoPencil)
+        autoToggle.fontColor = autoPencilMarkCompletion ? .green : .red
+        overlay.addChild(autoToggle)
+
+        // Theme toggle
+        let themeLabel = makeOverlayLabel("Theme:", fontSize: 16, at: CGPoint(x: -150, y: -20))
+        themeLabel.horizontalAlignmentMode = .left
+        overlay.addChild(themeLabel)
+
+        let lightBtn = makeOverlayLabel("Light", fontSize: 14, at: CGPoint(x: -30, y: -20), button: .themeLight)
+        lightBtn.fontColor = !isDarkMode ? accentColor : .white
+        overlay.addChild(lightBtn)
+
+        let darkBtn = makeOverlayLabel("Dark", fontSize: 14, at: CGPoint(x: 50, y: -20), button: .themeDark)
+        darkBtn.fontColor = isDarkMode ? accentColor : .white
+        overlay.addChild(darkBtn)
+
+        overlay.addChild(makeOverlayLabel("Close", fontSize: 18, at: CGPoint(x: 0, y: -90), button: .settingsClose))
+
+        presentOverlay(overlay, zPosition: 70)
+        settingsOverlay = overlay
     }
 
-    // Generate a puzzle by removing cells while keeping a unique solution
-    func generateUniquePuzzle(removals: Int) {
-        // start with a full solution
-        board = Array(repeating: Array(repeating: 0, count: gridSize), count: gridSize)
-        _ = fillBoard(&board)
-        // attempt removals
-        given = Array(repeating: Array(repeating: true, count: gridSize), count: gridSize)
-        var positions = [(Int,Int)]()
-        for r in 0..<gridSize { for c in 0..<gridSize { positions.append((r,c)) } }
-        positions.shuffle()
-        var removed = 0
-        for (r,c) in positions {
-            if removed >= removals { break }
-            let backup = board[r][c]
-            board[r][c] = 0
-            var copy = board
-            let sols = countSolutions(&copy, limit: 2)
-            if sols == 1 {
-                given[r][c] = false
-                removed += 1
-            } else {
-                board[r][c] = backup
-            }
-        }
-        // if we couldn't remove enough, accept what we have
+    private func hideSettingsOverlay() {
+        settingsOverlay?.removeFromParent()
+        settingsOverlay = nil
     }
 
-    // Count number of solutions (stop early at limit)
-    func countSolutions(_ board: inout [[Int]], limit: Int) -> Int {
-        // find first empty
-        var row = -1
-        var col = -1
-        outer: for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                if board[r][c] == 0 { row = r; col = c; break outer }
-            }
-        }
-        if row == -1 { return 1 } // full -> one solution
+    // MARK: Timer
 
-        var total = 0
-        for n in 1...9 {
-            if isValid(n, row: row, col: col, in: board) {
-                board[row][col] = n
-                let cnt = countSolutions(&board, limit: limit)
-                total += cnt
-                board[row][col] = 0
-                if total >= limit { return total }
-            }
-        }
-        return total
-    }
-
-    func fillBoard(_ board: inout [[Int]]) -> Bool {
-        for r in 0..<gridSize {
-            for c in 0..<gridSize {
-                if board[r][c] == 0 {
-                    let numbers = Array(1...9).shuffled()
-                    for n in numbers {
-                        if isValid(n, row: r, col: c, in: board) {
-                            board[r][c] = n
-                            if fillBoard(&board) { return true }
-                            board[r][c] = 0
-                        }
-                    }
-                    return false
-                }
-            }
-        }
-        return true
-    }
-
-    func isValid(_ n: Int, row: Int, col: Int, in board: [[Int]]) -> Bool {
-        for i in 0..<gridSize {
-            if board[row][i] == n { return false }
-            if board[i][col] == n { return false }
-        }
-        let br = (row/3)*3
-        let bc = (col/3)*3
-        for r in br..<(br+3) {
-            for c in bc..<(bc+3) {
-                if board[r][c] == n { return false }
-            }
-        }
-        return true
-    }
-
-    func solve(_ board: inout [[Int]]) -> Bool {
-        return fillBoard(&board)
-    }
-
-    // Setup timer label at the top
-    private func setupTimerLabel() {
+    /// Creates the timer and difficulty labels at the top, below the Dynamic Island.
+    private func setupTimerLabels() {
         timerLabel?.removeFromParent()
         difficultyLabel?.removeFromParent()
-        
-        let timerColor = isDarkMode ? SKColor.white : SKColor.black
-        
+
         let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
         label.fontSize = 24
-        label.fontColor = timerColor
-        // Position below dynamic island
-        label.position = CGPoint(x: size.width/2, y: size.height - 90)
-        label.zPosition = 999 // Ensure always on top
-        label.text = "Time: 00:00"
+        label.fontColor = textColor
+        label.position = CGPoint(x: size.width / 2, y: size.height - 90)
+        label.zPosition = 999
         addChild(label)
         timerLabel = label
-        
+        updateTimerLabel()
+
         let diffLabel = SKLabelNode(fontNamed: "AvenirNext-Bold")
         diffLabel.fontSize = 20
-        diffLabel.fontColor = timerColor
-        diffLabel.position = CGPoint(x: size.width/2, y: size.height - 120)
+        diffLabel.fontColor = textColor
+        diffLabel.position = CGPoint(x: size.width / 2, y: size.height - 120)
         diffLabel.zPosition = 999
-        let difficultyNames = ["", "Easy", "Medium", "Hard"]
-        diffLabel.text = currentDifficulty > 0 ? "Difficulty: \(difficultyNames[currentDifficulty])" : ""
+        let names = [1: "Easy", 2: "Medium", 3: "Hard"]
+        diffLabel.text = names[game.difficulty].map { "Difficulty: \($0)" } ?? ""
         addChild(diffLabel)
         difficultyLabel = diffLabel
     }
-    // Start timer
+
+    /// Starts the clock from the game's current elapsed time.
     private func startTimer() {
         timer?.invalidate()
-        elapsedSeconds = 0
         updateTimerLabel()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.elapsedSeconds += 1
-            self?.updateTimerLabel()
+            MainActor.assumeIsolated {
+                self?.timerTick()
+            }
         }
     }
-    // Stop timer
+
+    private func timerTick() {
+        game.elapsedSeconds += 1
+        updateTimerLabel()
+        // Save so a resumed game continues from the same time.
+        if !gameOver { game.save() }
+    }
+
     private func stopTimer() {
         timer?.invalidate()
         timer = nil
     }
-    // Update timer label
+
     private func updateTimerLabel() {
-        let min = elapsedSeconds / 60
-        let sec = elapsedSeconds % 60
-        let timeStr = String(format: "Time: %02d:%02d", min, sec)
-        timerLabel?.text = timeStr
-    }
-    // Show generating overlay
-    private func showGeneratingOverlay() {
-        generatingOverlay?.removeFromParent()
-        let overlay = SKNode()
-        let bg = SKShapeNode(rectOf: CGSize(width: size.width * 0.7, height: 80), cornerRadius: 10)
-        bg.fillColor = SKColor(white: 0.0, alpha: 0.7)
-        bg.strokeColor = .clear
-        bg.position = CGPoint(x: size.width/2, y: size.height/2)
-        overlay.addChild(bg)
-        let label = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        label.text = "Generating board..."
-        label.fontSize = 22
-        label.fontColor = .white
-        label.position = bg.position
-        overlay.addChild(label)
-        overlay.zPosition = 100
-        addChild(overlay)
-        generatingOverlay = overlay
-    }
-    // Hide generating overlay
-    private func hideGeneratingOverlay() {
-        generatingOverlay?.removeFromParent()
-        generatingOverlay = nil
-        bringTimerToFront()
-    }
-    override func willMove(from view: SKView) {
-        super.willMove(from: view)
-        stopTimer()
-    }
-
-    override func didChangeSize(_ oldSize: CGSize) {
-        super.didChangeSize(oldSize)
-        // Reposition timer and difficulty labels below the dynamic island
-        if size.width > 0 && size.height > 0 {
-            timerLabel?.position = CGPoint(x: size.width/2, y: size.height - 90)
-            difficultyLabel?.position = CGPoint(x: size.width/2, y: size.height - 120)
-        }
-    }
-
-    private func bringTimerToFront() {
-        if let label = timerLabel {
-            label.removeFromParent()
-            addChild(label)
-        }
-    }
-
-    override func update(_ currentTime: TimeInterval) {
-        // Ensure timer and difficulty labels are always positioned correctly and visible
-        if let label = timerLabel, size.width > 0 && size.height > 0 {
-            let expectedX = size.width/2
-            let expectedY = size.height - 90
-            label.position = CGPoint(x: expectedX, y: expectedY)
-        }
-        if let label = difficultyLabel, size.width > 0 && size.height > 0 {
-            let expectedX = size.width/2
-            let expectedY = size.height - 120
-            label.position = CGPoint(x: expectedX, y: expectedY)
-        }
-    }
-
-    // MARK: - Settings Overlay
-    func showSettingsOverlay() {
-        settingsOverlay?.removeFromParent()
-        let overlay = SKNode()
-        let bg = SKShapeNode(rectOf: CGSize(width: size.width * 0.85, height: 280), cornerRadius: 12)
-        bg.fillColor = isDarkMode ? SKColor(white: 0.2, alpha: 0.95) : SKColor(white: 0.0, alpha: 0.7)
-        bg.strokeColor = .clear
-        bg.position = CGPoint(x: size.width/2, y: size.height/2)
-        overlay.addChild(bg)
-
-        let title = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        title.text = "Settings"
-        title.fontSize = 24
-        title.fontColor = .white
-        title.position = CGPoint(x: bg.position.x, y: bg.position.y + 110)
-        overlay.addChild(title)
-
-        // Pencil Mark Autocompletion Toggle
-        let pencilLabel = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        pencilLabel.text = "Pencil Mark Auto-Complete:"
-        pencilLabel.fontSize = 16
-        pencilLabel.fontColor = .white
-        pencilLabel.horizontalAlignmentMode = .left
-        pencilLabel.position = CGPoint(x: bg.position.x - 150, y: bg.position.y + 50)
-        overlay.addChild(pencilLabel)
-
-        let pencilToggle = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        pencilToggle.text = autoPencilMarkCompletion ? "ON" : "OFF"
-        pencilToggle.fontSize = 16
-        pencilToggle.fontColor = autoPencilMarkCompletion ? .green : .red
-        pencilToggle.name = "toggle_pencil"
-        pencilToggle.position = CGPoint(x: bg.position.x + 130, y: bg.position.y + 50)
-        overlay.addChild(pencilToggle)
-
-        // Theme Toggle
-        let themeLabel = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        themeLabel.text = "Theme:"
-        themeLabel.fontSize = 16
-        themeLabel.fontColor = .white
-        themeLabel.horizontalAlignmentMode = .left
-        themeLabel.position = CGPoint(x: bg.position.x - 150, y: bg.position.y - 20)
-        overlay.addChild(themeLabel)
-
-        let lightBtn = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        lightBtn.text = "Light"
-        lightBtn.fontSize = 14
-        lightBtn.fontColor = !isDarkMode ? .blue : .white
-        lightBtn.name = "theme_light"
-        lightBtn.position = CGPoint(x: bg.position.x - 30, y: bg.position.y - 20)
-        overlay.addChild(lightBtn)
-
-        let darkBtn = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        darkBtn.text = "Dark"
-        darkBtn.fontSize = 14
-        darkBtn.fontColor = isDarkMode ? .blue : .white
-        darkBtn.name = "theme_dark"
-        darkBtn.position = CGPoint(x: bg.position.x + 50, y: bg.position.y - 20)
-        overlay.addChild(darkBtn)
-
-        // Close button
-        let closeBtn = SKLabelNode(fontNamed: "AvenirNext-Bold")
-        closeBtn.text = "Close"
-        closeBtn.fontSize = 18
-        closeBtn.fontColor = .white
-        closeBtn.name = "settings_close"
-        closeBtn.position = CGPoint(x: bg.position.x, y: bg.position.y - 90)
-        overlay.addChild(closeBtn)
-
-        overlay.zPosition = 70
-        addChild(overlay)
-        settingsOverlay = overlay
-    }
-
-    func hideSettingsOverlay() {
-        settingsOverlay?.removeFromParent()
-        settingsOverlay = nil
+        timerLabel?.text = String(format: "Time: %02d:%02d", game.elapsedSeconds / 60, game.elapsedSeconds % 60)
     }
 }
